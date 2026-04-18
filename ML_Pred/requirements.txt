@@ -1,0 +1,7 @@
+# NumPy 2.x often breaks PyTorch with "numpy.core.umath failed to import" — stay on 1.26.x
+numpy>=1.26.4,<2.0.0
+torch>=2.0,<3
+transformers>=4.36
+flask>=3.0
+tqdm>=4.66
+python-dotenv>=1.0

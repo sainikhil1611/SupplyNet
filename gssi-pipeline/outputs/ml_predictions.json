@@ -1,0 +1,8 @@
+{
+  "predictions": {
+    "1m_ahead": -0.247,
+    "3m_ahead": -0.186,
+    "6m_ahead": 0.321
+  },
+  "last_date": "2025-03-01"
+}
