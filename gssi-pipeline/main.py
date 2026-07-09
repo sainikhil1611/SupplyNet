@@ -270,8 +270,10 @@ def run_export():
 
     print(f"Exported to {export_path}")
 
-    # Also copy to backend public directory for serving
-    backend_data = os.path.join(
+    # Also copy to the directory the Backend reads from. In containers this is a
+    # shared volume (set GSSI_EXPORT_DIR to the mount path); on the host it defaults
+    # to the sibling Backend/data/ directory.
+    backend_data = os.environ.get("GSSI_EXPORT_DIR") or os.path.join(
         os.path.dirname(__file__), "..", "Backend", "data"
     )
     os.makedirs(backend_data, exist_ok=True)

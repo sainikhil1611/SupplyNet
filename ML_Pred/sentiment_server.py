@@ -42,7 +42,7 @@ def get_pipeline() -> DomainSentimentPipeline:
         if not os.path.isfile(MODEL_PATH):
             raise FileNotFoundError(
                 f"Trained model not found at {MODEL_PATH}. "
-                "Train with `python domain_updated.py` or set SENTIMENT_MODEL_PATH in LexiSnap/.env."
+                "Train with `python domain_updated.py` or set SENTIMENT_MODEL_PATH in ML_Pred/.env."
             )
         _pipeline = DomainSentimentPipeline.load(MODEL_PATH)
         # Portable inference: avoid CUDA mismatch when checkpoint was saved on GPU

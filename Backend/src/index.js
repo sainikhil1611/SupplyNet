@@ -40,7 +40,7 @@ function mergeEnvFromPath(relPath) {
     console.warn("mergeEnvFromPath:", relPath, e instanceof Error ? e.message : e);
   }
 }
-mergeEnvFromPath("LexiSnap/.env");
+mergeEnvFromPath("ML_Pred/.env");
 mergeEnvFromPath("Frontend/.env");
 
 if (typeof process.env.GEMINI_API_KEY === "string") {
@@ -64,7 +64,14 @@ const CHAT_REGION_CANDIDATES = [
   "Turkish Straits",
 ];
 
-app.use(cors({ origin: true }));
+// Scope CORS to the configured Frontend origin(s) when CORS_ORIGIN is set
+// (comma-separated list allowed); reflects any Origin (dev-friendly default)
+// when unset, since no cookies/credentials are sent on any route.
+const corsOriginEnv = process.env.CORS_ORIGIN?.trim();
+const corsOrigin = corsOriginEnv
+  ? corsOriginEnv.split(",").map((o) => o.trim()).filter(Boolean)
+  : true;
+app.use(cors({ origin: corsOrigin }));
 app.use(express.json());
 
 const MACRO_TTL_MS = 4 * 60 * 1000;
@@ -517,11 +524,16 @@ app.get("/api/sentiment/trending-news", async (req, res) => {
 // —— GSSI Early Warning System Endpoints ——
 
 function loadGSSIData() {
-  // Try multiple possible paths for the GSSI export JSON
-  const paths = [
+  // Try multiple possible paths for the GSSI export JSON. GSSI_EXPORT_DIR (set to a
+  // shared Docker volume in compose) takes priority over the host-dev fallback paths.
+  const paths = [];
+  if (process.env.GSSI_EXPORT_DIR) {
+    paths.push(join(process.env.GSSI_EXPORT_DIR, "gssi_export.json"));
+  }
+  paths.push(
     join(__dirname, "..", "data", "gssi_export.json"),
     join(__dirname, "..", "..", "gssi-pipeline", "outputs", "gssi_export.json"),
-  ];
+  );
   for (const p of paths) {
     if (existsSync(p)) {
       return JSON.parse(readFileSync(p, "utf-8"));
