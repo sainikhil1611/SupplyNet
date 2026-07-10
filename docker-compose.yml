@@ -1,0 +1,72 @@
+services:
+  frontend:
+    build:
+      context: ./Frontend
+      args:
+        # NEXT_PUBLIC_* vars must be set at BUILD time (Next.js inlines them
+        # into the client bundle). Point this at the backend service.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8301}
+        NEXT_PUBLIC_OPENWEATHER_API_KEY: ${NEXT_PUBLIC_OPENWEATHER_API_KEY:-}
+    container_name: supplynet-frontend
+    ports:
+      # Host port shifted off 3000 to avoid clashing with other projects
+      # sharing this Docker daemon.
+      - "3300:3000"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  backend:
+    build: ./Backend
+    container_name: supplynet-backend
+    environment:
+      PORT: "8001"
+      NEWS_API_KEY: ${NEWS_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      LEXISNAP_SENTIMENT_URL: http://ml-pred:8765
+      GSSI_EXPORT_DIR: /shared/gssi
+      CORS_ORIGIN: ${CORS_ORIGIN:-}
+    volumes:
+      - gssi-shared-data:/shared/gssi:ro
+      # Devcontainer only: mounts the whole repo so VS Code can edit every
+      # component from one attached container. Harmless for `docker compose up`.
+      - .:/workspaces/SupplyNet:cached
+    ports:
+      - "8301:8001"
+    depends_on:
+      - ml-pred
+    restart: unless-stopped
+
+  ml-pred:
+    build: ./ML_Pred
+    container_name: supplynet-ml-pred
+    environment:
+      # 0.0.0.0 so the backend container can reach this service by name;
+      # the code's own default (127.0.0.1) only accepts local connections.
+      LEXISNAP_SENTIMENT_HOST: 0.0.0.0
+      LEXISNAP_SENTIMENT_PORT: "8765"
+      # Uncomment and bind-mount a trained weights file to enable real scoring
+      # (see README "Training / providing the sentiment model"); without it
+      # /score stays a graceful 503 model_not_found.
+      # SENTIMENT_MODEL_PATH: /models/domain_sentiment_model.pt
+    # volumes:
+    #   - /path/to/domain_sentiment_model.pt:/models/domain_sentiment_model.pt:ro
+    ports:
+      - "8765:8765"
+    restart: unless-stopped
+
+  gssi-pipeline:
+    build: ./gssi-pipeline
+    container_name: supplynet-gssi-pipeline
+    # Batch job, not a service: excluded from `docker compose up` by default.
+    # Run on demand: docker compose run --rm gssi-pipeline
+    profiles: ["batch"]
+    environment:
+      FRED_API_KEY: ${FRED_API_KEY:-}
+      GSSI_EXPORT_DIR: /shared/gssi
+    volumes:
+      - gssi-shared-data:/shared/gssi
+    restart: "no"
+
+volumes:
+  gssi-shared-data:

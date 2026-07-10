@@ -1,0 +1,11 @@
+__pycache__
+.pytest_cache
+.venv
+*.pyc
+domain_sentiment_model.pt
+*.pt
+.env
+.env.*
+!.env.example
+.git
+.DS_Store
