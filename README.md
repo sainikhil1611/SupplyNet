@@ -1,373 +1,381 @@
 # SupplyNet — Global Supply Chain Stress Index (GSSI) Early Warning System
 
-An end-to-end system that measures and forecasts global supply chain stress, predicts its macro-financial impact, and visualizes it through an interactive dashboard. Built for the **GSSI Case Challenge**: detecting rising supply chain stress before it becomes a macro-financial crisis.
+SupplyNet measures and forecasts global supply chain stress, projects its
+macro-financial impact, and visualizes it through an interactive dashboard.
+Four independent components, no shared build system:
 
----
-
-## Table of Contents
-
-- [Problem Statement](#problem-statement)
-- [Architecture Overview](#architecture-overview)
-- [GSSI Pipeline (Python)](#gssi-pipeline-python)
-- [Backend (Node.js / Express)](#backend-nodejs--express)
-- [Frontend (Next.js)](#frontend-nextjs)
-- [ML Models](#ml-models)
-- [Data Sources](#data-sources)
-- [Quick Start](#quick-start)
-- [Project Structure](#project-structure)
-- [Key Technical Decisions](#key-technical-decisions)
-
----
-
-## Problem Statement
-
-Global supply chain disruptions spread into inflation, market volatility, and economic instability. Financial institutions and policymakers need better tools to detect rising stress **before** it becomes a full macro-financial shock.
-
-This project builds a **Global Supply Chain Stress Index (GSSI)** using economic, trade, energy, and market indicators, then applies forecasting models to predict future stress levels and evaluates how elevated stress affects inflation, asset prices, and sector risk.
-
----
-
-## Architecture Overview
+- **`gssi-pipeline/`** — Python analytical engine. Fetches economic/market
+  data, constructs the GSSI index (NY Fed GSCPI methodology), engineers ~50
+  features, fits a VAR model and an XGBoost forecaster, scores sector risk,
+  and exports `gssi_export.json` for the web layer. See
+  [ARCHITECTURE.md](ARCHITECTURE.md) for the full 6-phase pipeline breakdown.
+- **`Backend/`** — Node.js 22 / Express 4 (ESM) REST API. Serves the pipeline
+  export, crisis briefings, and a Gemini-powered chatbot; proxies sentiment
+  scoring to ML_Pred.
+- **`Frontend/`** — Next.js 16 / React 19 / TypeScript dashboard (Recharts,
+  Leaflet, Tailwind 4).
+- **`ML_Pred/`** — standalone Flask microservice that scores domain-specific
+  sentiment (finance/tech/business/politics/law) with a multi-adapter RoBERTa
+  model. Formerly named `LexiSnap`; some internal identifiers (env var
+  prefixes, log lines) still say `LEXISNAP_*`/"LexiSnap" — cosmetic only, not
+  a functional issue.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                        GSSI Pipeline (Python)                   │
-│  Data Fetchers → Index Construction → Feature Engineering       │
-│       → VAR Model → XGBoost Forecasting → Sector Risk          │
-│                         ↓ (JSON export)                         │
+│                    gssi-pipeline (Python, batch)                 │
+│  fetch → GSSI construction → features → VAR → XGBoost → sectors  │
+│                    ↓ writes gssi_export.json                     │
+│              (shared volume in containers, or                    │
+│               ../Backend/data/ on bare-metal host)                │
 ├─────────────────────────────────────────────────────────────────┤
-│                      Backend (Node.js/Express)                  │
-│  Serves GSSI data, crisis briefings, events, predictions        │
-│  Integrations: Google Gemini                                    │
-│                         ↓ (REST API)                            │
+│                  Backend (Node.js / Express, :8001)               │
+│  Serves GSSI data, crisis briefings (Gemini), chat, sentiment     │
+│  proxy  ──HTTP──▶  ML_Pred (Flask, :8765)                         │
 ├─────────────────────────────────────────────────────────────────┤
-│                       Frontend (Next.js 16)                     │
+│                  Frontend (Next.js 16, :3000)                     │
 │  Dashboard • GSSI Monitor • Gas Stations                          │
-│  Recharts • Leaflet Maps • Real-time data • ChatBot             │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+`gssi-pipeline` is a **batch job**, not a long-running service: it runs on
+demand (or on a schedule), writes `gssi_export.json`, and exits. The Backend
+reads that file on every request — no restart needed after a fresh pipeline
+run. Without a pipeline run, the Backend serves built-in fallback data with
+known stress events (COVID, 2021 supply chain crisis, Ukraine) baked in, so
+the dashboard is never empty.
+
 ---
 
-## GSSI Pipeline (Python)
+## Quick start (devcontainer — recommended)
 
-Location: `gssi-pipeline/`
+1. Prereqs: [Docker](https://docs.docker.com/get-docker/), [VS Code](https://code.visualstudio.com/) + the "Dev Containers" extension.
+2. Open this folder in VS Code → "Reopen in Container" when prompted. This
+   starts `frontend`, `backend`, and `ml-pred` via `docker-compose.yml` and
+   attaches to the `backend` service; `postCreateCommand` runs `npm ci` for
+   both Backend and Frontend automatically.
+3. Copy env files and fill in real values (all optional — see the
+   [Environment variables](#environment-variables) table):
+   ```bash
+   cp Backend/.env.example Backend/.env
+   cp Frontend/.env.example Frontend/.env
+   cp ML_Pred/.env.example ML_Pred/.env
+   cp gssi-pipeline/.env.example gssi-pipeline/.env
+   ```
+4. From a terminal attached to the container (or `docker compose exec backend bash`):
+   ```bash
+   cd Backend && npm run dev     # http://localhost:8301 (forwarded)
+   ```
+   In a second terminal: `cd Frontend && npm run dev` → http://localhost:3300.
+   `ml-pred` is already running as its own compose service (http://localhost:8765).
 
-The core analytical engine. Constructs the GSSI index and runs all forecasting models in a 6-phase pipeline:
+The devcontainer forwards ports 3300 (frontend), 8301 (backend), 8765
+(ml-pred) — shifted off the more common 3000/8000/8001 so this project can
+run alongside others on a shared Docker daemon without port clashes.
 
-### Phase 1 — Data Acquisition (`src/data/fetchers.py`)
+### Running the pipeline in the devcontainer
 
-Fetches 5 data categories from external sources:
+The pipeline is excluded from the default `docker compose up` (it's a batch
+job, not a service — see `profiles: ["batch"]` in `docker-compose.yml`). Run
+it on demand from a host terminal (outside the VS Code integrated terminal,
+which is attached to `backend`):
+```bash
+docker compose run --rm gssi-pipeline
+```
+This writes `gssi_export.json` to the `gssi-shared-data` named volume, which
+`backend` mounts read-only at `/shared/gssi` (`GSSI_EXPORT_DIR`). The next
+Backend request picks it up immediately.
 
-| Source | Series | Fallback |
-|--------|--------|----------|
-| **NY Fed GSCPI** | Official Global Supply Chain Pressure Index (xlsx) | Synthetic with crisis spikes |
-| **FRED** | CPI, PCE, PPI, Industrial Production, Unemployment, Yield Spread, Treasury 2Y, Consumer Sentiment | Synthetic seeded random walks |
-| **FRED** | Airfreight CPI, Import Price Index | Synthetic |
-| **Yahoo Finance** | S&P 500, VIX, WTI Oil, 10 Sector ETFs (XLB, XLP, XLE, XLF, XLV, XLI, XLRE, XLK, XLC, XLU) | Skipped |
-| **PolicyUncertainty.com** | Baker-Bloom-Davis Monetary Policy Uncertainty Index | FRED USEPUINDXM or synthetic |
+---
 
-All fetchers have synthetic data fallbacks so the pipeline runs end-to-end without API keys.
+## Manual setup (no devcontainer / no Docker)
 
-### Phase 2 — GSSI Construction (`src/features/index_construction.py`)
-
-Follows the **NY Fed GSCPI methodology**:
-
-1. **Select supply-side indicators** — airfreight CPI, import prices, PPI (all + intermediate), GSCPI
-2. **Orthogonalize against demand** — regress each supply indicator on industrial production growth and unemployment gap (with 0-6 month lags) to isolate pure supply shocks
-3. **Standardize** — zero mean, unit variance
-4. **PCA** — extract first principal component as the GSSI
-5. **Sign correction** — ensure positive GSSI = more stress (validated against GSCPI correlation)
-6. **Regime classification** — Normal (<1σ), Elevated (1-2σ), Severe (2-3σ), Critical (>3σ)
-
-### Phase 3 — Feature Engineering (`src/features/engineering.py`)
-
-Builds a ~50-column feature matrix across 7 categories:
-
-- **GSSI dynamics**: level, 3/6/12m momentum, volatility, acceleration, threshold flags
-- **Inflation pipeline**: YoY, MoM annualized, 3m MoM for CPI/PCE/PPI; PPI-CPI spread
-- **Financial conditions**: yield spread, VIX, S&P 500 returns and volatility
-- **Oil & policy**: WTI YoY and 3m change, MPU level and 3m average
-- **Interaction terms**: GSSI × MPU, GSSI × oil change, GSSI × VIX
-- **Lagged cross-correlations**: GSSI at 3/6/12m lags for inflation prediction
-- **Sector returns**: log returns for all 10 sector ETFs
-
-### Phase 4 — VAR / SVAR Model (`src/models/var_model.py`)
-
-Vector Autoregression on endogenous variables [GSSI, Inflation, Stock Returns] with exogenous controls [MPU, Oil]:
-
-- Automatic lag selection via AIC
-- Granger causality tests (GSSI → Inflation, GSSI → Stock Returns)
-- Impulse Response Functions — traces a 1σ GSSI shock through the system over 24 months
-- Forecast Error Variance Decomposition
-
-### Phase 5 — ML Forecasting (`src/models/ml_models.py`)
-
-**XGBoost** with TimeSeriesSplit cross-validation (5 folds) for multi-horizon forecasting:
-
-- **1-month ahead**: short-term stress prediction
-- **3-month ahead**: medium-term outlook
-- **6-month ahead**: strategic planning horizon
-
-Reports RMSE and MAE for each horizon. Feature importance analysis identifies key predictors.
-
-### Phase 6 — Sector Risk Analysis (`src/models/sector_risk.py`)
-
-Estimates sector-level sensitivity to GSSI shocks using sectoral VAR:
-
-- Computes β-sensitivity of each sector's returns to GSSI innovations
-- Regime-conditional return analysis (how sectors perform during Normal vs. Elevated vs. Severe stress)
-- Generates actionable portfolio signals: overweight/underweight recommendations by regime
-
-### Running the Pipeline
-
+**GSSI pipeline** (from repo root):
 ```bash
 cd gssi-pipeline
+python -m venv .venv && source .venv/bin/activate   # requires Python 3.12 — see .python-version
+pip install -r requirements.txt
+# On macOS, XGBoost needs OpenMP: brew install libomp
+python main.py --all      # fetch + build + export (or --export alone to reuse the committed CSVs)
+```
+
+**Backend** (from `Backend/`):
+```bash
+npm install
+cp .env.example .env      # fill in real values, all optional
+npm run dev                # http://127.0.0.1:8001 (node --watch)
+```
+
+**Frontend** (from `Frontend/`):
+```bash
+npm install
+cp .env.example .env
+npm run dev                 # http://127.0.0.1:3000
+```
+
+**ML_Pred sentiment service** (from `ML_Pred/`):
+```bash
+./run_server.sh            # creates .venv, installs requirements.txt, runs sentiment_server.py
+# or manually:
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-
-# Full pipeline (fetch + build + export)
-python main.py --all
-
-# Individual phases
-python main.py --fetch      # Data acquisition only
-python main.py --build      # Build GSSI + models (uses cached data)
-python main.py --export     # Export JSON for frontend
-python main.py --dashboard  # Launch Streamlit dashboard
+cp .env.example .env
+python sentiment_server.py  # http://127.0.0.1:8765
 ```
-
-**Environment variables** (optional):
-```
-FRED_API_KEY=your_fred_api_key   # For real economic data (free at https://fred.stlouisfed.org/docs/api/api_key.html)
-```
-
----
-
-## Backend (Node.js / Express)
-
-Location: `Backend/`
-
-REST API server that serves pipeline outputs and handles real-time features.
-
-### API Endpoints
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/api/gssi/data` | GET | Full GSSI dataset (timeseries, metrics, sectors, inflation impact) |
-| `/api/gssi/metrics` | GET | Current GSSI value, regime, delta, volatility |
-| `/api/gssi/timeseries?months=N` | GET | GSSI time series (last N months) |
-| `/api/gssi/forecast` | GET | 6-month GSSI forecast (AR(6) model) |
-| `/api/gssi/sectors` | GET | Sector sensitivity data |
-| `/api/gssi/signals` | GET | Portfolio signals: regime, advice, over/underweight |
-| `/api/events` | GET | Latest geopolitical events (mock data) |
-| `/api/crisis/briefing` | GET | AI-generated crisis briefing (Gemini) |
-| `/api/shipping/status` | GET | Tanker tracking metrics (mock data) |
-| `/api/charts/risk-oil` | GET | Risk vs. oil price trend data (mock data) |
-| `/api/map/data?region=X` | GET | Map markers for geopolitical events (mock data) |
-| `/api/chat` | POST | ChatBot powered by Gemini 2.5 Flash |
-
-### GSSI Data Flow
-
-The backend loads `gssi_export.json` (produced by the pipeline's `--export` step). If no pipeline data exists, it generates realistic fallback data with known stress events (COVID, supply chain crisis, Ukraine) baked in.
-
-### External Integrations
-
-- **Google Gemini** — powers ChatBot and AI crisis briefing analysis
+Without a trained `domain_sentiment_model.pt`, the server still starts:
+`/health` returns `200` with `"ok": false, "model_loaded": false`, and
+`/score` returns a clean `503 model_not_found` — see
+[Training / providing the sentiment model](#training--providing-the-sentiment-model).
 
 ---
 
-## Frontend (Next.js)
+## Environment variables
 
-Location: `Frontend/`
+All variables are optional across all four components — nothing crashes on
+startup when a key is unset; each integration degrades to fallback/synthetic
+data or a clean error response instead.
 
-Built with **Next.js 16**, **React 19**, **Recharts**, **Leaflet**, and **Tailwind CSS 4**.
+### `Backend/.env`
 
-### Pages
+| Variable | Purpose | Behavior when unset |
+|---|---|---|
+| `PORT` | Express listen port | Defaults to `8001` |
+| `NEWS_API_KEY` | NewsAPI.org key for live headlines | `/api/events`, `/api/map/data`, `/api/sentiment/trending-news` return empty/error-flagged responses |
+| `GEMINI_API_KEY` | Google Gemini API key | `/api/chat` and crisis-briefing enrichment fall back to local heuristic replies (no LLM) |
+| `LEXISNAP_SENTIMENT_URL` | Base URL of the ML_Pred service | Defaults to `http://127.0.0.1:8765`; docker-compose sets it to `http://ml-pred:8765` |
+| `GSSI_EXPORT_DIR` | Directory containing `gssi_export.json` | Falls back to `./data/gssi_export.json`, then `../gssi-pipeline/outputs/gssi_export.json`, then built-in synthetic fallback data |
+| `CORS_ORIGIN` | Comma-separated allow-list of origins | Reflects any request `Origin` (fine for local dev; no cookies/credentials are ever sent) |
 
-| Route | Description |
-|-------|-------------|
-| `/` | **StraitWatch Dashboard** — Global risk map, crisis briefing, event feed, risk-oil chart, shipping status, ChatBot |
-| `/gssi-dashboard` | **GSSI Early Warning System** — Time series chart, forecast, sector sensitivity, inflation impact pipeline, regime signals |
-| `/gas-stations` | **Gas Stations Map** — Nearby gas stations with real-time prices (Leaflet) |
+### `Frontend/.env` (`NEXT_PUBLIC_*` — inlined at **build** time, not read at runtime)
 
-### Key Components
+| Variable | Purpose | Behavior when unset |
+|---|---|---|
+| `NEXT_PUBLIC_API_URL` | Backend base URL | Frontend API calls silently no-op (no crash, no data) |
+| `NEXT_PUBLIC_OPENWEATHER_API_KEY` | Weather overlay on the maritime map | Overlay is simply not offered |
 
-| Component | What it does |
-|-----------|-------------|
-| `GSSITimeSeries` | Interactive GSSI chart with regime color bands (green/yellow/orange/red) |
-| `GSSIForecast` | 6-month ahead forecast visualization |
-| `GSSISectorSensitivity` | Bar chart of sector β-sensitivities to GSSI shocks |
-| `GSSIInflationImpact` | Inflation pipeline waterfall: PPI Crude → PPI Intermediate → PPI Finished → PCE Goods → PCE Headline |
-| `GSSISignalsPanel` | Current regime, GSSI value, portfolio advice, over/underweight signals |
-| `GlobalRiskMap` | Leaflet map with geopolitical event markers |
-| `RiskOilPriceChart` | Dual-axis chart: geopolitical risk vs. WTI crude oil price |
-| `CrisisBriefing` | AI-generated event summary with risk score and predicted oil impact |
-| `EventFeed` | Real-time event feed with severity tags |
-| `ShippingStatus` | Maritime metrics: tankers in region, avg speed, reroutes |
-| `ChatBot` | StraitWatch AI assistant (Gemini-powered) |
+### `ML_Pred/.env`
 
----
+| Variable | Purpose | Behavior when unset |
+|---|---|---|
+| `LEXISNAP_SENTIMENT_HOST` | Flask bind host | Defaults to `127.0.0.1`; docker-compose sets `0.0.0.0` so the Backend container can reach it by service name |
+| `LEXISNAP_SENTIMENT_PORT` | Flask bind port | Defaults to `8765` |
+| `SENTIMENT_MODEL_PATH` (or legacy `LEXISNAP_MODEL_PATH`) | Path to trained `.pt` weights | Falls back to `ML_Pred/domain_sentiment_model.pt`; if that file also doesn't exist, `/health` reports `model_loaded: false` and `/score` returns `503 model_not_found` — documented, graceful degraded state, not a crash |
 
-## ML Models
+### `gssi-pipeline/.env`
 
-Location: `MLmodel/`
+| Variable | Purpose | Behavior when unset |
+|---|---|---|
+| `FRED_API_KEY` | Federal Reserve Economic Data API key | Falls back to synthetic random-walk data for shipping-cost and macro series — no crash |
+| `GSSI_EXPORT_DIR` | Where to copy `gssi_export.json` after `--export` | Defaults to the sibling `../Backend/data/` directory; docker-compose points this at the shared volume also mounted into `backend` |
 
-Additional standalone ML models for oil price prediction:
-
-- `EventsToOil.py` — Maps geopolitical events to oil price movements using gradient boosted classification
-- `predict_events.py` — Event prediction pipeline
-- `mock_dataset.py` — Synthetic event dataset generation
-- `generate_realistic_predictions.py` — Produces `oil_price_predictions.csv` for the frontend
-- `oil_move_model.pkl` — Pre-trained model artifact
-
-### Jupyter Notebooks
-
-- `crude_oil_news_analysis.ipynb` — NLP analysis of crude oil news headlines (sentiment, topic modeling)
-- `oil_volatility_model.ipynb` — GARCH-family volatility modeling for oil prices
+**Note on the FRED key**: this repo's `gssi-pipeline/.env` contains a real,
+gitignored (never committed) `FRED_API_KEY`. Because it sat in a local `.env`
+file in a shared project folder, it is flagged here for **rotation as a
+precaution**, independent of whether it was ever exposed.
 
 ---
 
-## Data Sources
+## API reference (Backend, `:8001`)
 
-| Dataset | Source | Frequency | Purpose |
-|---------|--------|-----------|---------|
-| GSCPI | NY Federal Reserve | Monthly | Official supply chain pressure baseline |
-| CPI, PCE, PPI | FRED (BLS) | Monthly | Inflation pipeline tracking |
-| Industrial Production | FRED | Monthly | Demand proxy for orthogonalization |
-| Unemployment Rate | FRED | Monthly | Demand proxy |
-| Yield Spread (10Y-2Y) | FRED | Daily→Monthly | Financial conditions |
-| Consumer Sentiment | FRED (UMich) | Monthly | Demand conditions |
-| S&P 500, Sector ETFs | Yahoo Finance | Monthly | Market and sector returns |
-| VIX | Yahoo Finance (CBOE) | Monthly | Market volatility |
-| WTI Crude Oil | Yahoo Finance | Monthly | Energy prices |
-| Monetary Policy Uncertainty | PolicyUncertainty.com | Monthly | Policy risk |
-| Geopolitical Events | Mock data | Real-time | Event-driven risk |
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/api/gssi/data` | Full GSSI dataset (timeseries, metrics, sectors, inflation impact, forecast) |
+| GET | `/api/gssi/metrics` | Current GSSI value, regime, delta, volatility |
+| GET | `/api/gssi/timeseries?months=N` | GSSI time series (last N months) |
+| GET | `/api/gssi/forecast` | 6-month GSSI forecast |
+| GET | `/api/gssi/sectors` | Sector sensitivity data |
+| GET | `/api/gssi/signals` | Portfolio signals: regime, advice, over/underweight |
+| GET | `/api/events` | Geopolitical events (NewsAPI if configured, else mock) |
+| GET | `/api/crisis/briefing` | AI-generated crisis briefing (Gemini if configured, else heuristic fallback) |
+| GET | `/api/shipping/status` | Tanker tracking metrics (mock data) |
+| GET | `/api/charts/risk-oil` | Risk vs. oil price trend data |
+| GET | `/api/map/data?region=X` | Map markers for geopolitical events |
+| GET | `/api/sentiment/trending-news` | Trending headlines scored via ML_Pred |
+| POST | `/api/chat` | ChatBot (Gemini if configured, else local fallback) |
+
+No dedicated `/health` route exists on the Backend; `GET /api/gssi/metrics`
+is a reliable liveness smoke test (always returns `200` — either from a real
+pipeline export or the built-in fallback data).
+
+### ML_Pred (`:8765`)
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/health` | `{"ok", "model_path", "model_loaded", "hint"}` — always `200`, `ok` reflects whether the weights file exists |
+| POST | `/score` | `{"items":[{"text","domain"}]}` → per-item scores + aggregate. Returns `503 model_not_found` if no trained weights are available — **this is expected, documented behavior in this repo, since no trained model ships with it.** |
 
 ---
 
-## Quick Start
+## Training / providing the sentiment model
 
-### Prerequisites
-
-- **Python 3.12** (for the GSSI pipeline)
-- **Node.js 18+** (for Backend and Frontend)
-
-### 1. Run the GSSI Pipeline
+`ML_Pred/domain_sentiment_model.pt` is **not shipped in this repository**
+(gitignored — large binary ML weights). `ML_Pred/domain_updated.py` defines
+`DomainSentimentPipeline`, a multi-domain (finance/tech/business/politics/law)
+adapter-based sentiment classifier on top of `roberta-base`, trainable with:
 
 ```bash
-cd gssi-pipeline
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-python main.py --all
+cd ML_Pred
+python domain_updated.py
 ```
 
-This fetches data, builds the GSSI index, trains models, and exports results.
+**This is not currently reproducible out of the box in this repo**: the
+`__main__` block's own comment says "Seed JSONL files are not in Git. Run
+once: `python seed_training_data.py`" — but `seed_training_data.py` does not
+exist anywhere in this repository, and none of the `data/*.jsonl` files it
+would produce (`finance_phrasebank.jsonl`, `tech_news.jsonl`, etc.) are
+present either. Training from scratch therefore requires first writing that
+seeding step and sourcing labeled data per domain — out of scope for this
+containerization pass.
 
-### 2. Start the Backend
+**To provide a model without retraining**, get a `domain_sentiment_model.pt`
+file trained elsewhere (compatible with the `Config`/`MultiDomainModel`
+classes in `domain_updated.py`) and either:
+- drop it at `ML_Pred/domain_sentiment_model.pt`, or
+- set `SENTIMENT_MODEL_PATH` (bare metal) / bind-mount it and set
+  `SENTIMENT_MODEL_PATH` in `docker-compose.yml`'s commented-out `ml-pred`
+  block (`volumes: - /path/to/domain_sentiment_model.pt:/models/domain_sentiment_model.pt:ro`).
 
-```bash
-cd Backend
-npm install
-cp .env.example .env    # Add your API keys (all optional)
-npm run dev             # Runs on http://localhost:8001
-```
+Inference always runs on CPU regardless of what device the checkpoint was
+trained on (`sentiment_server.py` forces `.to("cpu")` on load) — this is also
+why the Docker image installs the CPU-only PyTorch wheel (see
+[GPU note](#gpu-out-of-scope) below).
 
-### 3. Start the Frontend
+### GPU (out of scope)
 
-```bash
-cd Frontend
-npm install
-npm run dev             # Runs on http://localhost:3000
-```
-
-### Environment Variables
-
-**Backend `.env`:**
-```
-PORT=8001
-GEMINI_API_KEY=              # For ChatBot and crisis briefings
-```
-
-**GSSI Pipeline `.env`:**
-```
-FRED_API_KEY=                # For real FRED data (free key)
-```
-
-All API keys are optional — the system generates synthetic/fallback data when keys are missing.
+`ML_Pred/Dockerfile` installs `torch` from the PyTorch **CPU** wheel index
+(`https://download.pytorch.org/whl/cpu`) before installing
+`requirements.txt`, so `pip` finds the constraint already satisfied and never
+pulls the default CUDA/cuDNN-bundled wheel (multiple GB, unusable without a
+GPU passthrough anyway). Training a new model on a GPU is unaffected — do
+that outside this container, on a machine with CUDA — but the served
+inference container is CPU-only by design and not benchmarked here.
 
 ---
 
-## Project Structure
+## Testing
+
+No automated test suite exists in any of the four components (no
+`*.test.*`/`test_*.py` files, no test script in either `package.json`).
+Verification in this pass was manual/behavioral:
+
+- All four Docker images build successfully.
+- `docker compose up frontend backend ml-pred` — all three services start
+  and respond: Frontend `GET /` → `200`; Backend `GET /api/gssi/metrics` →
+  `200` (fallback data); ML_Pred `GET /health` → `200` (`ok: false`,
+  no model shipped) and `POST /score` → `503 model_not_found` (documented,
+  not a bug).
+- `docker compose run --rm gssi-pipeline` (batch job) writes
+  `gssi_export.json` to the shared volume; the Backend's next
+  `/api/gssi/metrics` response changes to reflect the freshly computed
+  values — confirms the pipeline → shared volume → Backend read path works
+  end-to-end.
+- `npx @devcontainers/cli up` + `exec` — devcontainer builds, `postCreateCommand`
+  installs Backend and Frontend dependencies, and an exec'd shell can reach
+  `ml-pred` by its compose service name.
+- **Not verified** (no real API keys available in this pass): actual Gemini
+  chat/briefing output, live NewsAPI headlines, live FRED macro data, and
+  OpenWeatherMap overlay data. Their absence-of-key fallback paths were
+  exercised and confirmed clean (no crashes, sensible fallback responses).
+
+---
+
+## Deployment
+
+Each component is an independent image; `docker-compose.yml` at the repo
+root wires them together for local/staging use with container name prefix
+`supplynet-` and host ports shifted to `3300`/`8301`/`8765` to avoid clashing
+with other projects on a shared Docker daemon:
+
+```bash
+docker compose build
+docker compose up -d frontend backend ml-pred   # gssi-pipeline is batch-only
+docker compose run --rm gssi-pipeline           # run the pipeline on demand
+```
+
+To build/run components independently for production:
+
+```bash
+# Frontend (from Frontend/) — multi-stage build, Next.js "standalone" output
+docker build -t supplynet-frontend --build-arg NEXT_PUBLIC_API_URL=https://your-backend.example.com .
+docker run -p 3000:3000 supplynet-frontend
+
+# Backend (from Backend/)
+docker build -t supplynet-backend .
+docker run --env-file .env -p 8001:8001 supplynet-backend
+
+# ML_Pred (from ML_Pred/)
+docker build -t supplynet-ml-pred .
+docker run --env-file .env -p 8765:8765 supplynet-ml-pred
+
+# gssi-pipeline (from gssi-pipeline/) — run to completion, not a server
+docker build -t supplynet-gssi-pipeline .
+docker run --env-file .env -v gssi-data:/app/outputs supplynet-gssi-pipeline
+```
+
+When deploying, set `CORS_ORIGIN` on the Backend to the Frontend's real
+origin, and point `NEXT_PUBLIC_API_URL` at the Backend's real origin — both
+must be set at Frontend **build** time, not just at runtime.
+
+This container set runs on any host (Fly.io, Render, a VPS with Docker) —
+see [DEPLOYMENT.md](../DEPLOYMENT.md) in the Projects root for the general
+walkthrough.
+
+---
+
+## Project structure
 
 ```
 SupplyNet/
-├── gssi-pipeline/                # Python analytical engine
-│   ├── main.py                   # CLI entry point (--fetch, --build, --all, --export, --dashboard)
-│   ├── requirements.txt
-│   ├── dashboard/
-│   │   └── app.py                # Streamlit dashboard
-│   ├── src/
-│   │   ├── config.py             # FRED key, paths, thresholds
-│   │   ├── data/
-│   │   │   └── fetchers.py       # 5 data source fetchers with fallbacks
-│   │   ├── features/
-│   │   │   ├── index_construction.py  # PCA-based GSSI construction
-│   │   │   └── engineering.py         # 50-feature matrix builder
-│   │   └── models/
-│   │       ├── var_model.py      # VAR/SVAR + Granger + IRF
-│   │       ├── ml_models.py      # XGBoost multi-horizon forecaster
-│   │       └── sector_risk.py    # Sector sensitivity + regime analysis
-│   ├── data/
-│   │   ├── raw/                  # Fetched CSV files
-│   │   └── processed/            # GSSI index + feature matrix
-│   └── outputs/
-│       └── gssi_export.json      # JSON export for web frontend
-│
-├── Backend/                      # Node.js REST API
-│   ├── src/
-│   │   └── index.js              # Express server + all endpoints
-│   └── data/
-│       └── gssi_export.json      # Copied from pipeline
-│
-├── Frontend/                     # Next.js 16 dashboard
-│   ├── src/
-│   │   ├── app/
-│   │   │   ├── page.tsx          # Main dashboard (StraitWatch)
-│   │   │   ├── gssi-dashboard/   # GSSI Early Warning System
-│   │   │   └── gas-stations/     # Gas station finder
-│   │   ├── components/           # React components
-│   │   └── lib/
-│   │       ├── api.ts            # Backend API client
-│   │       └── api-types.ts      # TypeScript interfaces
-│   └── public/
-│       └── oil_price_predictions.csv
-│
-├── MLmodel/                      # Standalone ML models
-│   ├── EventsToOil.py            # Event → oil price impact model
-│   ├── predict_events.py
-│   ├── mock_dataset.py
-│   ├── generate_realistic_predictions.py
-│   └── oil_move_model.pkl
-│
-├── crude_oil_news_analysis.ipynb # NLP analysis notebook
-├── oil_volatility_model.ipynb    # GARCH volatility notebook
-└── gssi_implementation_guide.jsx # Implementation specification
+├── gssi-pipeline/            # Python analytical engine (batch job)
+│   ├── main.py                # CLI: --fetch / --build / --export / --all / --dashboard
+│   ├── src/{data,features,models}/
+│   ├── data/{raw,processed}/  # committed sample CSVs
+│   ├── outputs/                # gssi_export.json (gitignored), charts, ml_predictions.json
+│   └── Dockerfile
+├── Backend/                   # Node.js / Express REST API
+│   ├── src/index.js
+│   ├── data/                  # local gssi_export.json cache (gitignored)
+│   └── Dockerfile
+├── Frontend/                  # Next.js 16 dashboard
+│   ├── src/{app,components,lib}/
+│   └── Dockerfile
+├── ML_Pred/                   # Flask sentiment microservice
+│   ├── domain_updated.py      # DomainSentimentPipeline, Config, training entry point
+│   ├── sentiment_server.py    # Flask app: /health, /score
+│   └── Dockerfile
+├── .devcontainer/devcontainer.json
+├── docker-compose.yml
+├── ARCHITECTURE.md            # deep dive on the gssi-pipeline's 6 phases
+└── AI_USAGE_REPORT.md
 ```
 
 ---
 
-## Key Technical Decisions
+## Known limitations
 
-1. **Orthogonalization before PCA** — Following NY Fed GSCPI methodology, we regress supply indicators against demand proxies (IP growth, unemployment gap with lags) before extracting the principal component. This isolates genuine supply-side stress from demand-driven price changes.
-
-2. **Synthetic fallbacks everywhere** — Every data fetcher generates deterministic synthetic data (seeded RNG) when APIs are unavailable. The pipeline always runs end-to-end, making it reproducible and demo-friendly.
-
-3. **Multi-horizon forecasting** — XGBoost models at 1/3/6 month horizons with TimeSeriesSplit CV prevent look-ahead bias. Feature importance analysis identifies which indicators matter most at each horizon.
-
-4. **Regime-conditional analysis** — Portfolio recommendations change based on GSSI regime (Normal → risk-on cyclicals; Severe → defensive staples/healthcare + VIX hedges).
-
-5. **Inflation pipeline tracking** — The waterfall from PPI Crude Materials → PPI Intermediate → PPI Finished → PCE Goods → PCE Headline quantifies how supply chain stress transmits into consumer prices.
-
-6. **Immutable state patterns in Next.js** — Module-level arrays use spread/slice instead of push/shift to avoid SSR frozen object errors.
-
-7. **Pipeline → JSON → API pattern** — The Python pipeline exports a single `gssi_export.json` that the Node backend serves. This decouples the analytical engine from the web layer — the pipeline can run on a schedule (cron) independently of the web server.
+- **No test suite** in any of the four components.
+- **`ML_Pred` model not shipped and not currently retrainable from this repo
+  alone** — `seed_training_data.py`, referenced by `domain_updated.py`'s own
+  entry point, does not exist in the repository, nor do the training JSONL
+  files it would generate. `/score` returns a documented `503` without an
+  externally supplied model.
+- **Hardcoded sector sensitivities and inflation-impact multipliers** in
+  `gssi-pipeline/main.py`'s export step (static research-based values, not
+  computed from the live VAR/IRF results) — see
+  [ARCHITECTURE.md](ARCHITECTURE.md#hardcoded-vs-working-components) for the
+  full list.
+- **CORS defaults to reflecting any Origin** when `CORS_ORIGIN` is unset —
+  acceptable because no route sets cookies or reads credentials, but should
+  be scoped explicitly before any public deployment.
+- **Gemini/NewsAPI/FRED-dependent behavior is unverified in this pass** — this
+  containerization/fix pass confirmed each integration's graceful,
+  no-crash fallback path with no API keys present; it did not exercise real
+  Gemini chat responses, live NewsAPI headlines, or live FRED macro data,
+  all of which require real keys and quota.
+- **`LEXISNAP_*` naming survives in a few places** (env var names in
+  ML_Pred, backend proxy variable name, log line "LexiSnap sentiment
+  server") after the `LexiSnap → ML_Pred` directory rename — cosmetic only,
+  does not affect behavior.
+- Backend's `CORS_ORIGIN`/`NEWS_API_KEY`/`GEMINI_API_KEY` and gssi-pipeline's
+  `FRED_API_KEY` are all optional; a real `FRED_API_KEY` already present in
+  this repo's local `gssi-pipeline/.env` (gitignored, never committed) is
+  flagged for rotation as a precaution.
