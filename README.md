@@ -61,6 +61,24 @@ the dashboard is never empty.
    cp ML_Pred/.env.example ML_Pred/.env
    cp gssi-pipeline/.env.example gssi-pipeline/.env
    ```
+   `docker-compose.yml` loads `Backend/.env`, `ML_Pred/.env`, and
+   `gssi-pipeline/.env` into their respective containers at runtime via
+   `env_file:` (each is `required: false`, so `docker compose up` still
+   works with none of them present). So `NEWS_API_KEY`, `GEMINI_API_KEY`,
+   `CORS_ORIGIN`, and `FRED_API_KEY` reach their containers automatically —
+   no root `.env` or shell export needed.
+
+   **Exception: `Frontend/.env`.** `NEXT_PUBLIC_*` vars are inlined into the
+   client bundle at **build** time by Next.js, so `env_file` (which only
+   injects runtime container env) can't deliver them — copying
+   `Frontend/.env` alone has no effect on the compose-built image. To
+   override `NEXT_PUBLIC_API_URL` / `NEXT_PUBLIC_OPENWEATHER_API_KEY`, set
+   them as compose build args instead: put them in a root `.env` (gitignored,
+   next to `docker-compose.yml`) or export them in your shell, then rebuild:
+   ```bash
+   echo "NEXT_PUBLIC_OPENWEATHER_API_KEY=..." >> .env   # repo-root .env
+   docker compose build frontend && docker compose up -d frontend
+   ```
 4. From a terminal attached to the container (or `docker compose exec backend bash`):
    ```bash
    cd Backend && npm run dev     # http://localhost:8301 (forwarded)
@@ -68,9 +86,12 @@ the dashboard is never empty.
    In a second terminal: `cd Frontend && npm run dev` → http://localhost:3300.
    `ml-pred` is already running as its own compose service (http://localhost:8765).
 
-The devcontainer forwards ports 3300 (frontend), 8301 (backend), 8765
-(ml-pred) — shifted off the more common 3000/8000/8001 so this project can
-run alongside others on a shared Docker daemon without port clashes.
+The devcontainer forwards container ports 3000 (frontend), 8001 (backend),
+8765 (ml-pred) directly out of the containers via VS Code's own port
+forwarding. docker-compose separately *publishes* those same container
+ports to the host as 3300, 8301, 8765 — shifted off the more common
+3000/8000/8001 so this project can run alongside others on a shared Docker
+daemon without port clashes.
 
 ### Running the pipeline in the devcontainer
 
@@ -134,6 +155,12 @@ All variables are optional across all four components — nothing crashes on
 startup when a key is unset; each integration degrades to fallback/synthetic
 data or a clean error response instead.
 
+**In `docker compose`**: `Backend/.env`, `ML_Pred/.env`, and
+`gssi-pipeline/.env` are loaded into their containers at runtime via
+`env_file:` in `docker-compose.yml` (each `required: false`, so `up` works
+fine with none of them present). `Frontend/.env` is the one exception — see
+the build-time note under `Frontend/.env` below.
+
 ### `Backend/.env`
 
 | Variable | Purpose | Behavior when unset |
@@ -151,6 +178,17 @@ data or a clean error response instead.
 |---|---|---|
 | `NEXT_PUBLIC_API_URL` | Backend base URL | Frontend API calls silently no-op (no crash, no data) |
 | `NEXT_PUBLIC_OPENWEATHER_API_KEY` | Weather overlay on the maritime map | Overlay is simply not offered |
+
+**In `docker compose`**, these are **not** read from `Frontend/.env` — Next.js
+bakes `NEXT_PUBLIC_*` values into the client JS at build time, and by the
+time a container is running that build already happened, so `env_file:`
+(runtime-only) can't reach them. `docker-compose.yml` instead passes them as
+build `args:` on the `frontend` service, resolved from a **repo-root**
+`.env` or the invoking shell — never from `Frontend/.env`. To change them:
+put `NEXT_PUBLIC_...=...` in a root `.env` (gitignored) or `export` it, then
+`docker compose build frontend`. Manual/bare-metal `npm run dev` and
+`npm run build` *do* read `Frontend/.env` normally (standard Next.js
+behavior, unaffected by compose).
 
 ### `ML_Pred/.env`
 

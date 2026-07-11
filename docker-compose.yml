@@ -5,6 +5,13 @@ services:
       args:
         # NEXT_PUBLIC_* vars must be set at BUILD time (Next.js inlines them
         # into the client bundle). Point this at the backend service.
+        #
+        # LIMITATION: Compose only resolves ${...} interpolation here from
+        # the shell environment or a root-level .env (project directory),
+        # never from Frontend/.env — env_file only injects runtime container
+        # env, which is useless for values already baked into the built JS.
+        # To override these, put them in a root .env (gitignored, see
+        # README) or export them before `docker compose build`/`up`.
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8301}
         NEXT_PUBLIC_OPENWEATHER_API_KEY: ${NEXT_PUBLIC_OPENWEATHER_API_KEY:-}
     container_name: supplynet-frontend
@@ -19,13 +26,20 @@ services:
   backend:
     build: ./Backend
     container_name: supplynet-backend
+    # Loads Backend/.env if present (cp Backend/.env.example Backend/.env)
+    # so NEWS_API_KEY/GEMINI_API_KEY/CORS_ORIGIN reach the container.
+    # IMPORTANT: `environment:` takes precedence over `env_file:` per-key —
+    # NEWS_API_KEY/GEMINI_API_KEY/CORS_ORIGIN must NOT also be listed below,
+    # or an unset shell var (`${VAR:-}` => "") would silently clobber the
+    # value loaded from Backend/.env. Only compose-pinned networking values
+    # belong in `environment:`.
+    env_file:
+      - path: ./Backend/.env
+        required: false
     environment:
       PORT: "8001"
-      NEWS_API_KEY: ${NEWS_API_KEY:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       LEXISNAP_SENTIMENT_URL: http://ml-pred:8765
       GSSI_EXPORT_DIR: /shared/gssi
-      CORS_ORIGIN: ${CORS_ORIGIN:-}
     volumes:
       - gssi-shared-data:/shared/gssi:ro
       # Devcontainer only: mounts the whole repo so VS Code can edit every
@@ -40,6 +54,12 @@ services:
   ml-pred:
     build: ./ML_Pred
     container_name: supplynet-ml-pred
+    # Loads ML_Pred/.env if present (e.g. a SENTIMENT_MODEL_PATH override).
+    # The `environment:` block below takes precedence for the compose-pinned
+    # host/port values.
+    env_file:
+      - path: ./ML_Pred/.env
+        required: false
     environment:
       # 0.0.0.0 so the backend container can reach this service by name;
       # the code's own default (127.0.0.1) only accepts local connections.
@@ -61,8 +81,16 @@ services:
     # Batch job, not a service: excluded from `docker compose up` by default.
     # Run on demand: docker compose run --rm gssi-pipeline
     profiles: ["batch"]
+    # Loads gssi-pipeline/.env if present so FRED_API_KEY reaches the
+    # container. IMPORTANT: `environment:` takes precedence over `env_file:`
+    # per-key, so FRED_API_KEY must NOT also be listed below, or an unset
+    # shell var would silently clobber the value loaded from
+    # gssi-pipeline/.env. Only the compose-pinned shared-volume path belongs
+    # in `environment:`.
+    env_file:
+      - path: ./gssi-pipeline/.env
+        required: false
     environment:
-      FRED_API_KEY: ${FRED_API_KEY:-}
       GSSI_EXPORT_DIR: /shared/gssi
     volumes:
       - gssi-shared-data:/shared/gssi

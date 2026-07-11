@@ -3,7 +3,7 @@
   "dockerComposeFile": "../docker-compose.yml",
   "service": "backend",
   "workspaceFolder": "/workspaces/SupplyNet",
-  "forwardPorts": [3300, 8301, 8765],
+  "forwardPorts": [3000, 8001, 8765],
   "postCreateCommand": "cd Backend && npm ci && cd ../Frontend && npm ci",
   "customizations": {
     "vscode": {
